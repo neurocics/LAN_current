@@ -27,11 +27,28 @@ function GLAN = timefreq_stata(GLAN,cfg)
 %     stata,'lme'
 %
 %   glm_matrix = [ ]
-%  RegressorOI = index of the predictor in cfg.glm_matrix.
-%                For 'lme', the LAST column is the random-intercept
-%                grouping variable and is not a fixed-effect predictor.
-%                The intercept added by fitlme is indexed internally,
-%                so RegressorOI=1 selects glm_matrix(:,1), not intercept.
+%  RegressorOI = index of the predictor in cfg.glm_matrix. The full
+%                second-level model is fitted ONCE and all coefficients are
+%                saved with LAN-compatible field names:
+%                  GLAN.timefreq.stat{stat,column}.t  % t statistic
+%                  GLAN.timefreq.stat{stat,column}.b  % beta estimate
+%                  GLAN.timefreq.pval{stat,column}    % uncorrected p
+%                  GLAN.timefreq.hh{stat,column}      % p < alpha
+%                stat = nbcomp (statistical comparison index).
+%                column=1 retains the effect selected by RegressorOI for
+%                legacy scripts accessing {stat} without a second index.
+%                column=k+1 stores original model coefficient k; for LME,
+%                k=1 intercept, k=2 first predictor, k=3 second predictor.
+%                (The selected coefficient therefore also has an alias.)
+%                For one cfg.comp entry: frequency x electrode x time.
+%                For multiple entries: add a 4th comparison-entry dimension.
+%                See GLAN.timefreq.model_info{stat} for column mapping.
+%                GLAN.data retains the existing selected-effect beta maps.
+%                For LME, the LAST glm_matrix column supplies (1|subject)
+%                and is not a fixed-effect coefficient.
+%  regressor_names = optional cellstr naming glm_matrix columns (e.g.
+%                {'postCPT','postFBT','subject'}). Defaults to X1,X2,...
+%  NOTE: LME permutation-based MCP is not implemented in this function.
 % -------------------------------------------------
 %  stata =   'nonparametric' || 1
 %             
@@ -60,6 +77,10 @@ function GLAN = timefreq_stata(GLAN,cfg)
 %  Rodrigo Henriquez
 %  Francisco Zamorano
 
+% 28.10.2026 (PB-IA) Save second-level maps as stat(.t/.b), pval and hh;
+%                     preserve {stat} plots and expose all model coefficients.
+% 28.10.2026 (PB-IA) Save all second-level coefficients, including intercept;
+%                     select RegressorOI only for MCP and legacy maps.
 % 10.07.2023 (PB) fix time in models
 % 28.04.2020 (PB) fix an error in permutation test por paired data with null/permute  models! 
 % 08.07.2019 (PB) improving multiple comparison correction for cluters
@@ -157,23 +178,24 @@ else
 end
 
 if strcmp(stata,'glm') || strcmp(stata,'robust') || strcmp(stata,'lme')
-    RegressorOI = getcfg(cfg, 'RegressorOI',1);
-
-    % In lan_model_stat('lme'), the formula starts with 'Y ~ 1'.
-    % Its first coefficient is therefore the FIXED intercept, whereas
-    % cfg.glm_matrix columns start with the actual predictors.
-    % The final glm_matrix column is reserved for the random-intercept group.
+    RegressorOI = getcfg(cfg, 'RegressorOI', 1);
+    nPredictors = size(glm_matrix, 2);
     if strcmp(stata,'lme')
-        nFixed = size(glm_matrix,2) - 1;
-        if ~isscalar(RegressorOI) || ~isnumeric(RegressorOI) || ...
-                ~isfinite(RegressorOI) || RegressorOI ~= fix(RegressorOI) || ...
-                RegressorOI < 1 || RegressorOI > nFixed
-            error('timefreq_stata:InvalidRegressorOI', ...
-                ['For lme, cfg.RegressorOI must index a FIXED-effect ' ...
-                 'column of cfg.glm_matrix (1 to %d); the last ' ...
-                 'column is the subject/group ID.'], nFixed);
-        end
-        indexROF_lme = RegressorOI + 1;
+        nPredictors = nPredictors - 1; % Last column is (1|subject).
+    end
+    if ~isnumeric(RegressorOI) || ~isscalar(RegressorOI) || ...
+            ~isfinite(RegressorOI) || RegressorOI ~= fix(RegressorOI) || ...
+            RegressorOI < 1 || RegressorOI > nPredictors
+        error('timefreq_stata:InvalidRegressorOI', ...
+            'RegressorOI must be a fixed-effect predictor index from 1 to %d.', nPredictors);
+    end
+    % Coefficient indices returned by lan_model_stat:
+    % LME/robust: intercept=1, predictors start at 2.
+    % GLM: design matrix coefficients are returned without adding an intercept.
+    if strcmp(stata,'lme') || strcmp(stata,'robust')
+        indexROF_model = RegressorOI + 1;
+    else
+        indexROF_model = RegressorOI;
     end
 end
 
@@ -284,6 +306,13 @@ try
 catch
     mcp=0;
     disp('I''ll not made correction for multiple comparison')
+end
+
+if mcp == 1 && strcmp(stata,'lme')
+    error('timefreq_stata:LME_MCPNotImplemented', ...
+        ['The full LME (intercept + all fixed effects) can be saved with cfg.mcp=0. ' ...
+         'LME multiple-comparison correction requires a valid model-specific ' ...
+         'permutation/null procedure, which is not implemented here.']);
 end
 
 if mcp ==1
@@ -1047,65 +1076,177 @@ if ifstata && ~mdif && ~no1_st
             [pval, stat] = lan_nonparametric(a,cfg);
         case {'glm','robust', 'lme'}
             cfgM=[];
-            cfgM.type = stata ; %'glm'; % , 'robust', 'lme' % -------------------------------------------------------
-            cfgM.ops = ['pre(Second Level ' stata    ' MODEL)' ];
+            cfgM.type = stata;
+            cfgM.ops = ['pre(Second Level ' stata ' MODEL)'];
             cfgM.texto = texto;
-            
-            Regressors=[];
-            for nR =1:size(glm_matrix,2)
-               Regressors{nR} =  glm_matrix(:,nR)';
+
+            Regressors = cell(1,size(glm_matrix,2));
+            for nR = 1:size(glm_matrix,2)
+                Regressors{nR} = glm_matrix(:,nR)';
             end
-            
+
+            % Keep the original LAN field names and single-index semantics.
+            % Column 1 is the selected effect for old plot scripts; columns
+            % 2:(nCoeff+1) are ALL coefficients in lan_model_stat order.
+            % LME: coefficients are [intercept, fixed predictors]; the last
+            % column of glm_matrix is a random-intercept grouping variable.
+            % Robust: coefficients are [intercept, all predictors].
+            % GLM: input matrix columns are already the full design matrix.
+            if strcmp(stata,'lme')
+                nCoeff = size(glm_matrix,2);
+            elseif strcmp(stata,'robust')
+                nCoeff = size(glm_matrix,2)+1;
+            else
+                nCoeff = size(glm_matrix,2);
+            end
+
+            predictor_names = getcfg(cfg,'regressor_names',{});
+            if isempty(predictor_names)
+                predictor_names = arrayfun(@(k) ['X' num2str(k)], ...
+                    1:size(glm_matrix,2), 'UniformOutput',false);
+            end
+            if ~iscell(predictor_names) || numel(predictor_names) ~= size(glm_matrix,2)
+                error('timefreq_stata:InvalidRegressorNames', ...
+                    'cfg.regressor_names must contain one name per glm_matrix column.');
+            end
+            if strcmp(stata,'lme')
+                coefficient_names = [{'Intercept'}, predictor_names(1:end-1)];
+            elseif strcmp(stata,'robust')
+                coefficient_names = [{'Intercept'}, predictor_names];
+            else
+                coefficient_names = predictor_names;
+                for k = 1:nCoeff
+                    if all(glm_matrix(:,k) == 1)
+                        coefficient_names{k} = 'Intercept';
+                    end
+                end
+            end
+
+            model_info = struct();
+            model_info.type = stata;
+            model_info.terms = coefficient_names;
+            model_info.predictor_names = predictor_names;
+            model_info.n_coefficients = nCoeff;
+            model_info.predictor_to_coefficient = (1:nPredictors) + ...
+                double(strcmp(stata,'lme') || strcmp(stata,'robust'));
+            model_info.random_group_column = [];
+            if strcmp(stata,'lme')
+                model_info.random_group_column = size(glm_matrix,2);
+            end
+            model_info.conditions = cond(:)';
+            model_info.groups = group(:)';
+            if numel(a) == 1
+                model_info.dimorder = {'frequency','electrode','time'};
+            else
+                model_info.dimorder = ...
+                    {'frequency','electrode','time','comparison_entry'};
+            end
+            model_info.selected_predictor = RegressorOI;
+            model_info.selected_coefficient = indexROF_model;
+            model_info.mcp_fields_available_only_if_computed = ...
+                {'hhc','pvalc','pvalc_d','clusig'};
+            model_info.legacy_column = 1;
+            model_info.coefficient_to_column = 2:(nCoeff+1);
+            model_info.predictor_to_column = ...
+                model_info.predictor_to_coefficient + 1;
+            model_info.column_terms = [{'Selected: ' coefficient_names{indexROF_model}}, ...
+                coefficient_names];
+            GLAN.timefreq.model_info{nbcomp} = model_info;
+
+            if numel(a) > 1
+                warning('timefreq_stata:MultipleModelEntries', ...
+                    ['The model contains multiple cfg.comp entries. ' ...
+                     'Each result map has a fourth comparison-entry dimension; ' ...
+                     'downstream plots expecting 3D need an entry selection.']);
+            end
+
             for i = 1:length(a)
                 if isempty(Regressors)
-                [r_pval r_stat] = lan_model_stat(a{i}, cfgM);    
+                    [r_pval,r_stat] = lan_model_stat(a{i},cfgM);
                 else
-                [r_pval r_stat] = lan_model_stat(cat(2,a(i),Regressors{:}), cfgM);
+                    [r_pval,r_stat] = lan_model_stat(cat(2,a(i),Regressors{:}),cfgM);
                 end
-                % LME: skip the automatic fixed intercept at index 1.
-                % GLM/robust: preserve their original index convention.
-                if strcmp(stata,'lme')
-                    indexROF = indexROF_lme;
-                else
-                    indexROF = RegressorOI;
+
+                for k = 1:nCoeff
+                    output_col = k + 1; % col=1 remains the legacy selected ROI
+                    if numel(a) == 1
+                        % This structure is what the downstream plot scripts
+                        % expect: fieldnames(stat{stav}) returns 't' first.
+                        GLAN.timefreq.stat{nbcomp,output_col} = ...
+                            struct('t',r_stat.t{k},'b',r_stat.b{k});
+                        GLAN.timefreq.pval{nbcomp,output_col} = r_pval{k};
+                        GLAN.timefreq.hh{nbcomp,output_col} = r_pval{k} < alpha;
+                    else
+                        % Retain all cfg.comp entries on an explicit 4th axis.
+                        if i == 1
+                            sz = [size(r_stat.t{k},1),size(r_stat.t{k},2), ...
+                                  size(r_stat.t{k},3),numel(a)];
+                            GLAN.timefreq.stat{nbcomp,output_col} = struct( ...
+                                't',nan(sz,'like',r_stat.t{k}), ...
+                                'b',nan(sz,'like',r_stat.b{k}));
+                            GLAN.timefreq.pval{nbcomp,output_col} = ...
+                                nan(sz,'like',r_pval{k});
+                            GLAN.timefreq.hh{nbcomp,output_col} = false(sz);
+                        end
+                        maps = GLAN.timefreq.stat{nbcomp,output_col};
+                        maps.t(:,:,:,i) = r_stat.t{k};
+                        maps.b(:,:,:,i) = r_stat.b{k};
+                        GLAN.timefreq.stat{nbcomp,output_col} = maps;
+                        GLAN.timefreq.pval{nbcomp,output_col}(:,:,:,i) = r_pval{k};
+                        GLAN.timefreq.hh{nbcomp,output_col}(:,:,:,i) = ...
+                            r_pval{k} < alpha;
+                    end
                 end
-                pval{group(i),cond(i)}=r_pval{indexROF};
-                stat{group(i),cond(i)}=r_stat.t{indexROF};
-                betas{group(i),cond(i)}=r_stat.b{indexROF};
+
+                % Retain original per-group/condition beta maps in GLAN.data.
+                betas{group(i),cond(i)} = r_stat.b{indexROF_model};
             end
-            
-            % for MCP calculatation will be use A and not  v_freq
-            %clear v_freq
+
+            % Legacy scripts use stat{stav}, pval{stav}, hh{stav} to plot
+            % exactly one selected effect, even when all coefficients exist.
+            selected_col = indexROF_model + 1;
+            GLAN.timefreq.stat{nbcomp,1} = ...
+                GLAN.timefreq.stat{nbcomp,selected_col};
+            GLAN.timefreq.pval{nbcomp,1} = ...
+                GLAN.timefreq.pval{nbcomp,selected_col};
+            GLAN.timefreq.hh{nbcomp,1} = ...
+                GLAN.timefreq.hh{nbcomp,selected_col};
+            GLAN.data = betas;
+
+            % The existing MCP code operates on the selected effect only.
+            % Supplying numeric arrays here avoids mixing cell arrays of
+            % per-entry maps with matrices of tests/clusters.
+            stat = GLAN.timefreq.stat{nbcomp,1}.t;
+            pval = GLAN.timefreq.pval{nbcomp,1};
+            hh = GLAN.timefreq.hh{nbcomp,1};
+            hhsig = sign(stat);
         otherwise
             error(['ERROR: stata: '  stata ' UNKOWN'] );
     end
     
     % Save results in the LAN structur 
     
-    %-------case of model glm   robust lme-------
-    if iscell(pval)
-    GLAN.timefreq.stat(:,nbcomp) = stat(:)';   
-    GLAN.timefreq.pval(:,nbcomp) = pval(:)';
-    for np = 1:length(pval)
-    hh = false(size(pval{np}));
-    hh(pval{np}<alpha)=true;
-    GLAN.timefreq.hh{np,nbcomp} = hh  ;
-    GLAN.data = betas;
-    end
-    %----------------------------------------------
-
-    else
-
-    GLAN.timefreq.stat{nbcomp} = stat;   
-    GLAN.timefreq.pval{nbcomp} = pval;
-    hh = false(size(pval));
-    hh(pval<alpha)=true;
-    GLAN.timefreq.hh{nbcomp} =hh  ;
-    if length(a)==2 %&&  ~strcmp(stata,'nonparametric');
-       hhsig = sign(mean(a{1},4)- mean(a{2},4));
-    elseif length(a)==1 %&&  ~strcmp(stata,'nonparametric');
-       hhsig = sign(mean(a{1},4)); 
-    end
+    % Model outputs are already saved above using the LAN-compatible
+    % comparison-first convention. Preserve the existing non-model branch.
+    if strcmp(stata,'nonparametric')
+        if iscell(pval)
+            GLAN.timefreq.stat(:,nbcomp) = stat(:)';
+            GLAN.timefreq.pval(:,nbcomp) = pval(:)';
+            for np = 1:length(pval)
+                hh = pval{np} < alpha;
+                GLAN.timefreq.hh{np,nbcomp} = hh;
+            end
+        else
+            GLAN.timefreq.stat{nbcomp} = stat;
+            GLAN.timefreq.pval{nbcomp} = pval;
+            hh = pval < alpha;
+            GLAN.timefreq.hh{nbcomp} = hh;
+            if length(a)==2
+                hhsig = sign(mean(a{1},4)- mean(a{2},4));
+            elseif length(a)==1
+                hhsig = sign(mean(a{1},4));
+            end
+        end
     end
 elseif ifstata && mdif && ~no1_st
      
@@ -1257,24 +1398,31 @@ end
 % MULTIPLE COMPARISON CORRECTION 
 % --
 
-if 0  % strcmp(stata,'glm')||strcmp(stata,'robust')
-             intercepto = glm_matrix==1;
-             intercepto = sum(intercepto,1)==size(intercepto,1);
-            % if any(intercepto) && size(glm_matrix,2)==1
-%               glm_matrix(:,intercepto) = []; 
-            %    indexROF=1;
-            % elseif ~any(intercepto) 
-            %    indexROF=RegressorOI+1; 
-            % else
-            %    indexROF=RegressorOI; 
-            % end    
-    
-    stat = GLAN.timefreq.stat{indexROF};
-    pval = GLAN.timefreq.pval{indexROF};
-    hh = false(size(pval));
-    hh(pval<alpha) = true;
+% All uncorrected model coefficient maps are saved in GLAN.timefreq.
+% For MCP, select exactly one observed coefficient from those maps.
+if mcp == 1 && any(strcmp(stata,{'glm','robust','lme'}))
+    if no1_st
+        error('timefreq_stata:ModelMCPReuseUnsupported', ...
+            'Model-based MCP requires a full run; cfg.nbcomp reuse is not implemented.');
+    end
+    if strcmp(stata,'lme')
+        error('timefreq_stata:LME_MCPNotImplemented', ...
+            ['All LME coefficients are saved when cfg.mcp=0. ' ...
+             'Permutation-based LME multiple-comparison correction is not ' ...
+             'implemented; an LME null distribution is required.']);
+    end
+    if numel(cond) ~= 1
+        error('timefreq_stata:ModelMCPMultipleConditions', ...
+            'Model-based MCP supports one cfg.comp entry per run.');
+    end
+    model_info_mcp = GLAN.timefreq.model_info{nbcomp};
+    indexROF = model_info_mcp.selected_coefficient;
+    % Both legacy plots and MCP use the exact same selected maps.
+    pval = GLAN.timefreq.pval{nbcomp,1};
+    stat = GLAN.timefreq.stat{nbcomp,1}.t;
+    hh = GLAN.timefreq.hh{nbcomp,1};
+    hhsig = sign(stat);
 end
-
 
 
 if (mcp == 1) && ifstata
@@ -1293,6 +1441,10 @@ end
 if em~=1
     stat = -log(pval);
     [hhc pvalc cluster] = cl_random_2d(hh,stat,alpha,nrandom);
+    pvalc_d = pvalc;
+    exG = [];
+    nr_cluster = [];
+    reals_clusig = cluster;
 else
     %--- Mask for fast computation 
     %if mcp_fast<1
@@ -1301,7 +1453,10 @@ else
        mcp_mask(isnan(pval))=1;
     %end
     %---- Cluster por permutacion
+    observed_pval_mcp = pval;
+    observed_hh_mcp = hh;
     for  nr = 0:nrandom
+        statcluster = []; % Never reuse the previous permutation's clusters.
         if nr
             texto = last_text(texto,[' permutation ' num2str(nr) ' of '  num2str(nrandom) ]);
         else
@@ -1381,7 +1536,7 @@ else
 
             %--
     %elseif    
-    elseif ~nr&&strcmp(cfg.m,'i') 
+    elseif ~nr&&strcmp(cfg.m,'i') && strcmp(stata,'nonparametric')
         
         
          rpaso2 = [];
@@ -1402,31 +1557,10 @@ else
                 end
          end
          rpaso2 = cat(4,rpaso2{:});
-    elseif ~nr&&(strcmp(stata, 'glm') || strcmp(stata, 'robust') )%% add other    mle ?
-        
-         if length(cond) >1
-            error([' Use MCP for glm model each only per one condition  once !!!!!!']) 
-         end
-      
-%             % detec intercep MODEL   
-             intercepto = glm_matrix==1;
-             intercepto = sum(intercepto,1)==size(intercepto,1);
-             if any(intercepto) && size(glm_matrix,2)==1
-%               glm_matrix(:,intercepto) = []; 
-                indexROF=1;
-             else
-                indexROF=RegressorOI+1; 
-             end            
-        
-        stat     = GLAN.timefreq.stat.t{indexROF};
+    elseif ~nr && (strcmp(stata,'glm') || strcmp(stata,'robust'))
+        % Observed maps selected from GLAN.timefreq.t/p above.
         hhsig = sign(stat);
-        pval = GLAN.timefreq.pval{indexROF};           
-        hh = false(size(pval));
-        hh(pval<alpha)=true;         
-        hhsig = sign(stat); 
-         
-         
-        
+
     elseif nr&&strcmp(cfg.m,'i') && strcmp(stata, 'nonparametric') 
          real_c = ones(1,n_cond(1));
          for i =  2:length(n_cond)
@@ -1469,51 +1603,19 @@ else
         hh = false(size(pval));
         hh(pval<alpha)=true; 
 
-    elseif  nr&&(strcmp(stata, 'glm') || strcmp(stata, 'robust'))  %% add other    mle ?
-        
-        
-%             % detec intercep MODEL   
-             intercepto = glm_matrix==1;
-             intercepto = sum(intercepto,1)==size(intercepto,1);
-             if any(intercepto) && size(glm_matrix,2)==1
-%               glm_matrix(:,intercepto) = []; 
-                indexROF=1;
-                         % Permuting Regressor for intercept model %% it is
-                         % nor the preference, use non paramteric stat and
-                         % firts level permutacion !!!!!!!!!
-                         real_RegressorOI = glm_matrix(:,RegressorOI);
-                         pass=0;
-                         %while pass <100;
-                             rand_RegressorOI = real_RegressorOI .* (sign(randi(2,size(real_RegressorOI))-1.5));
-                         %    if abs(corr(real_RegressorOI(:),rand_RegressorOI(:)))<.6 % check it !
-                         %        pass=100;
-                         %    else
-                         %        pass=pass+1;
-                         %    end
-                         %end
-             else
-                indexROF=RegressorOI+1; 
-                         % Permuting Regressor of interes 
-                         real_RegressorOI = glm_matrix(:,RegressorOI);
-                         pass=0;
-                         while pass<100
-                             rand_RegressorOI = real_RegressorOI(randperm(length(real_RegressorOI )));
-                             if abs(corr(real_RegressorOI(:),rand_RegressorOI(:)))<.6 % check it !
-                                 pass=100;
-                             else
-                                 pass=pass+1;
-                             end
-                         end
-             end 
-        
-        
-        
-        
+    elseif nr && (strcmp(stata,'glm') || strcmp(stata,'robust'))
+        % Permute ONLY the predictor selected for MCP; other covariates
+        % remain unchanged. Model coefficients themselves were all saved.
+        real_RegressorOI = glm_matrix(:,RegressorOI);
+        if strcmp(stata,'glm') && all(real_RegressorOI == 1) && ...
+                size(glm_matrix,2) == 1
+            % Sign flips for the single-column intercept-only GLM.
+            rand_RegressorOI = real_RegressorOI .* ...
+                (sign(randi(2,size(real_RegressorOI))-1.5));
+        else
+            rand_RegressorOI = real_RegressorOI(randperm(numel(real_RegressorOI)));
+        end
 
-        
-        
-        
-        
             cfgM=[];
             cfgM.type = stata; % , 'robust', 'lme'
             cfgM.ops = ['pre(Second Level ' stata '  MODEL)' ];
@@ -1535,8 +1637,10 @@ else
                 %-- fast computing, BUT decress precision !!!
                 borrame = ones(size(mcp_mask));
                 borrame(mcp_mask==1)=NaN;            
+                 a_mcp = cell(size(a));
                  for ia = 1:length(a)
-                 a{ia} = a{ia}.*repmat(borrame,[1 1 1 size(a{ia},4)]);
+                     a_mcp{ia} = a{ia} .* ...
+                         repmat(borrame,[1 1 1 size(a{ia},4)]);
                  end
                 %--
             
@@ -1544,9 +1648,9 @@ else
             
             for i = 1:length(a)
                 if isempty(Regressors)
-                [pval, stat] = lan_model_stat(a{i}, cfgM);    
+                [pval, stat] = lan_model_stat(a_mcp{i}, cfgM);    
                 else
-                [pval, stat] = lan_model_stat(cat(2,a(i),Regressors{:}), cfgM);
+                [pval, stat] = lan_model_stat(cat(2,a_mcp(i),Regressors{:}), cfgM);
                 end
                 %pval{i}=r_pval;
                 %stat{i}=r_stats;
@@ -1623,8 +1727,7 @@ else
                 
               % -- real and permute cluster 
                 if nr
-                maxcluster = max(statcluster);    
-                nr_cluster(nr) = maxcluster(1);
+                nr_cluster(nr) = max([0 statcluster]);
                 else
                 reals_cluster_stat = statcluster;
                 reals_clusig = clusig;
@@ -1644,14 +1747,16 @@ else
     
     % -- mantercalo p value per cluster 
     disp(' making mantercalo p value per cluster')
-    pvalc = ones(size(GLAN.timefreq.pval{nbcomp}));
-    pvalc_d = ones(size(GLAN.timefreq.pval{nbcomp}));
-    hhc = zeros(size(GLAN.timefreq.hh{nbcomp}));
+    pvalc = ones(size(observed_pval_mcp));
+    pvalc_d = ones(size(observed_pval_mcp));
+    hhc = zeros(size(observed_hh_mcp));
     cluster_ok = 0;
     cluster_dead = 0;
     
-    if isfield(GLAN.timefreq, 'nr_cluster' )
-       nr_cluster = [ GLAN.timefreq.nr_cluster{nbcomp}   nr_cluster] ;
+    if isfield(GLAN.timefreq, 'nr_cluster' ) && ...
+            numel(GLAN.timefreq.nr_cluster) >= nbcomp && ...
+            ~isempty(GLAN.timefreq.nr_cluster{nbcomp})
+       nr_cluster = [ GLAN.timefreq.nr_cluster{nbcomp} nr_cluster ];
     end
     
        [exG] = exgauss_fit(nr_cluster);
@@ -1674,7 +1779,7 @@ else
 end%-- if em=1
 %---
 if sum(bl~=0)
-GLAN.timefreq.cfg.norma{nbcom}=norma;    
+GLAN.timefreq.cfg.norma{nbcomp}=norma;    
 end
 
 GLAN.timefreq.hhc{nbcomp}=hhc;
